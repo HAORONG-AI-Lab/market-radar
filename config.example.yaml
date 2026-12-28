@@ -1,0 +1,108 @@
+# Market Radar example configuration.
+# Copy to config.yaml and edit symbols. Do not put webhook keys in this file.
+# Secrets belong in .env (see .env.example).
+#
+# These symbols are generic examples, not a portfolio and not advice.
+# Groups are extensible: add any group name with its own symbols and thresholds.
+
+timezone: America/Toronto
+
+market_hours:
+  timezone: America/Toronto
+  start: "09:30"
+  end: "16:00"
+  # 0 = Monday ... 6 = Sunday. Equity groups skip scans outside this window.
+  days: [0, 1, 2, 3, 4]
+
+scan:
+  interval_seconds: 300
+  # After a symbol alerts, stay quiet for this many hours...
+  cooldown_hours: 24
+  # ...unless price rises at least this many percent above the last alerted price.
+  step_up_pct: 3.0
+  # Maximum successful webhook wakes per local calendar day. 0 means unlimited.
+  max_wakes_per_day: 5
+
+webhook:
+  # Prefer WEBHOOK_URL in .env. A URL here is used only when the env var is empty.
+  url: ""
+  signature_header: X-Webhook-Signature
+  # Optional second header name. The value is read from WEBHOOK_AUTH_VALUE.
+  auth_header: ""
+  timeout_seconds: 12
+  max_retries: 3
+  retry_backoff_seconds: 0.5
+
+groups:
+  broad_etf:
+    description: Broad market ETFs. Lower sensitivity.
+    market_hours_only: true
+    symbols:
+      - symbol: VOO
+        currency: USD
+      - symbol: VFV.TO
+        currency: CAD
+    thresholds:
+      pct_change_1d: 1.8
+      pct_change_5d: 3.5
+      pct_change_10d: 6.0
+      consecutive_up_days: 4
+      rsi_14: 70
+      volume_ratio_20d: 1.5
+      pct_above_sma20: 2.5
+      # "Near high" means within this many percent of the prior high (or above it).
+      near_52w_high_pct: 1.5
+      near_20d_high_pct: 0.5
+    panic_drop:
+      enabled: false
+      pct_change_1d: -3.0
+      pct_change_5d: -6.0
+      rsi_14: 30
+
+  growth_stock:
+    description: Higher-volatility single stocks.
+    market_hours_only: true
+    symbols:
+      - symbol: TSLA
+        currency: USD
+      - symbol: AAPL
+        currency: USD
+    thresholds:
+      pct_change_1d: 4.0
+      pct_change_5d: 8.0
+      pct_change_10d: 12.0
+      consecutive_up_days: 4
+      rsi_14: 70
+      volume_ratio_20d: 1.5
+      pct_above_sma20: 5.0
+      near_52w_high_pct: 2.0
+      near_20d_high_pct: 1.0
+    panic_drop:
+      enabled: false
+      pct_change_1d: -6.0
+      pct_change_5d: -10.0
+      rsi_14: 30
+
+  crypto:
+    description: Crypto pairs. Scanned 24/7.
+    market_hours_only: false
+    symbols:
+      - symbol: BTC-USD
+        currency: USD
+      - symbol: ETH-USD
+        currency: USD
+    thresholds:
+      pct_change_1d: 6.0
+      pct_change_5d: 12.0
+      pct_change_10d: 20.0
+      consecutive_up_days: 4
+      rsi_14: 70
+      volume_ratio_20d: 1.5
+      pct_above_sma20: 8.0
+      near_52w_high_pct: 3.0
+      near_20d_high_pct: 1.5
+    panic_drop:
+      enabled: false
+      pct_change_1d: -8.0
+      pct_change_5d: -15.0
+      rsi_14: 30

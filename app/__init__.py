@@ -1,2 +1,3 @@
-"""MarketPulse — Self-hosted stock & crypto alert hub."""
-__version__ = "1.0.0"
+"""Market Radar — self-hosted emotional-rally monitor for a personal AI agent."""
+
+__version__ = "2.0.0"
