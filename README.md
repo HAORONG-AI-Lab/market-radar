@@ -1,5 +1,7 @@
 # Market Radar
 
+> **North Star:** Read **[DESIGN.md](DESIGN.md)** first. It is the authoritative high-level design — product philosophy, two-tier architecture, and hard boundaries. Future contributors and AI agents must follow it before changing this project.
+
 Self-hosted monitor for stocks, ETFs, and crypto. Market Radar watches a watchlist you define and wakes a personal AI agent — for example a **Grok Bot** webhook routine — only when a symbol looks like an **emotional, overheated short-term rally**. The decision is a fixed set of rules. A scan uses **zero LLM tokens**.
 
 It is meant to run on your own Ubuntu server. It is not a hosted web app, and it is not a trading system.
@@ -16,6 +18,8 @@ Market Radar grew out of MarketPulse. The FastAPI server, SQLite fallback, backg
 - Shows the latest scans, scores, cooldown state, and webhook deliveries on a local dark dashboard.
 
 ## Architecture
+
+Direction and boundaries: [DESIGN.md](DESIGN.md). Implementation map:
 
 ```mermaid
 flowchart LR
