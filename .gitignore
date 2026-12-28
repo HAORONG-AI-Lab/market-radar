@@ -2,10 +2,15 @@ __pycache__/
 *.pyc
 *.pyo
 .env
+config.yaml
 *.db
 *.sqlite
 *.sqlite3
+*.log
+logs/
+data/
 .pytest_cache/
 .ruff_cache/
 .venv/
 venv/
+.netlify/

@@ -1,29 +1,29 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterator
 
-from app.config import settings
-
-if settings.is_postgres:
-    import psycopg
-    from psycopg.rows import dict_row
+from app.config import get_settings
 
 
 def utcnow_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _p() -> str:
-    return "%s" if settings.is_postgres else "?"
+    return "%s" if get_settings().is_postgres else "?"
 
 
 @contextmanager
 def get_conn() -> Iterator[Any]:
+    settings = get_settings()
     if settings.is_postgres:
+        import psycopg
+        from psycopg.rows import dict_row
+
         conn = psycopg.connect(settings.database_url, row_factory=dict_row, autocommit=False)
         try:
             yield conn
@@ -34,9 +34,10 @@ def get_conn() -> Iterator[Any]:
         finally:
             conn.close()
     else:
-        conn = sqlite3.connect(settings.sqlite_path, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
+        path = Path(settings.sqlite_path)
+        if path.parent and str(path.parent) not in ("", "."):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3_connect(settings.sqlite_path)
         try:
             yield conn
             conn.commit()
@@ -47,360 +48,409 @@ def get_conn() -> Iterator[Any]:
             conn.close()
 
 
-def _rows_to_dicts(rows: list[Any]) -> list[dict[str, Any]]:
+def sqlite3_connect(path: str) -> Any:
+    import sqlite3
+
+    conn = sqlite3.connect(path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def _rows(rows: list[Any]) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-def _row_to_dict(row: Any) -> dict[str, Any] | None:
+def _row(row: Any) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+def _flag(value: Any) -> bool:
+    return bool(value)
+
+
 def init_db() -> None:
+    settings = get_settings()
     id_col = "SERIAL PRIMARY KEY" if settings.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
-    bool_type = "BOOLEAN" if settings.is_postgres else "INTEGER"
-    bool_true = "TRUE" if settings.is_postgres else "1"
-    bool_false = "FALSE" if settings.is_postgres else "0"
-
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS channels (
-                id {id_col},
-                name TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                target_url TEXT NOT NULL DEFAULT '',
-                telegram_bot_token TEXT NOT NULL DEFAULT '',
-                telegram_chat_id TEXT NOT NULL DEFAULT '',
-                enabled {bool_type} NOT NULL DEFAULT {bool_true},
-                created_at TEXT NOT NULL
-            )
             """
-        )
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS alerts (
-                id {id_col},
-                symbol TEXT NOT NULL,
-                asset_type TEXT NOT NULL DEFAULT 'stock',
-                condition TEXT NOT NULL,
-                threshold DOUBLE PRECISION NOT NULL,
-                cooldown_minutes INTEGER NOT NULL DEFAULT 30,
-                channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,
-                note TEXT NOT NULL DEFAULT '',
-                enabled {bool_type} NOT NULL DEFAULT {bool_true},
-                last_price DOUBLE PRECISION,
-                last_change_24h DOUBLE PRECISION,
-                last_rsi DOUBLE PRECISION,
-                last_checked_at TEXT,
-                last_triggered_at TEXT,
-                last_error TEXT NOT NULL DEFAULT '',
-                trigger_count INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS alert_events (
-                id {id_col},
-                alert_id INTEGER REFERENCES alerts(id) ON DELETE CASCADE,
-                symbol TEXT NOT NULL,
-                condition TEXT NOT NULL,
-                threshold DOUBLE PRECISION NOT NULL,
-                observed_value DOUBLE PRECISION NOT NULL,
+            CREATE TABLE IF NOT EXISTS symbol_snapshots (
+                symbol TEXT PRIMARY KEY,
+                group_name TEXT NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'USD',
                 price DOUBLE PRECISION,
-                message TEXT NOT NULL,
-                channel_name TEXT NOT NULL DEFAULT '',
-                delivered {bool_type} NOT NULL DEFAULT {bool_false},
+                pct_change_1d DOUBLE PRECISION,
+                pct_change_5d DOUBLE PRECISION,
+                pct_change_10d DOUBLE PRECISION,
+                consecutive_up_days INTEGER,
+                rsi_14 DOUBLE PRECISION,
+                volume_ratio_20d DOUBLE PRECISION,
+                pct_from_52w_high DOUBLE PRECISION,
+                pct_from_20d_high DOUBLE PRECISION,
+                pct_above_sma20 DOUBLE PRECISION,
+                above_upper_band INTEGER NOT NULL DEFAULT 0,
+                overheat_score DOUBLE PRECISION,
+                triggered INTEGER NOT NULL DEFAULT 0,
+                triggered_rules TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'pending',
+                suppress_reason TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                scanned_at TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS symbol_cooldowns (
+                symbol TEXT PRIMARY KEY,
+                last_alert_price DOUBLE PRECISION NOT NULL,
+                last_alert_at TEXT NOT NULL,
+                last_alert_id TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                id {id_col},
+                alert_id TEXT NOT NULL UNIQUE,
+                event_type TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                signal_count INTEGER NOT NULL DEFAULT 0,
+                delivered INTEGER NOT NULL DEFAULT 0,
+                counts_as_wake INTEGER NOT NULL DEFAULT 0,
                 delivery_status TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             )
             """
         )
-
-        # Optional seed rows for immediate first-boot experience
-        if settings.seed_defaults:
-            cur.execute("SELECT COUNT(*) AS cnt FROM alerts")
-            row = _row_to_dict(cur.fetchone())
-            if row and int(row["cnt"]) == 0:
-                now = utcnow_iso()
-                default_ch_id = None
-                if settings.default_webhook_url:
-                    kind = "discord" if "discord.com/api/webhooks" in settings.default_webhook_url else (
-                        "slack" if "hooks.slack.com" in settings.default_webhook_url else "webhook"
-                    )
-                    cur.execute(
-                        f"INSERT INTO channels (name, kind, target_url, enabled, created_at) "
-                        f"VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}) RETURNING id"
-                        if settings.is_postgres
-                        else f"INSERT INTO channels (name, kind, target_url, enabled, created_at) "
-                        f"VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()})",
-                        ("Default Webhook", kind, settings.default_webhook_url, True if settings.is_postgres else 1, now),
-                    )
-                    if settings.is_postgres:
-                        default_ch_id = cur.fetchone()["id"]
-                    else:
-                        default_ch_id = cur.lastrowid
-
-                samples = [
-                    ("BTC", "crypto", "price_above", 100000.0, 60, default_ch_id, "Bitcoin 6-figure breakout watch"),
-                    ("ETH", "crypto", "pct_change_24h", 5.0, 60, default_ch_id, "Ethereum 24h momentum move"),
-                    ("AAPL", "stock", "price_below", 200.0, 60, default_ch_id, "Apple pullback alert"),
-                    ("NVDA", "stock", "rsi_above", 70.0, 120, default_ch_id, "NVIDIA overbought RSI watch"),
-                ]
-                for sym, atype, cond, thresh, cd, ch_id, note in samples:
-                    cur.execute(
-                        f"INSERT INTO alerts (symbol, asset_type, condition, threshold, cooldown_minutes, channel_id, note, enabled, created_at) "
-                        f"VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()})",
-                        (sym, atype, cond, thresh, cd, ch_id, note, True if settings.is_postgres else 1, now),
-                    )
-
-
-def _normalize_bool(item: dict[str, Any], key: str) -> dict[str, Any]:
-    if key in item:
-        item[key] = bool(item[key])
-    return item
-
-
-# --- Channels ---
-
-def list_channels() -> list[dict[str, Any]]:
-    with get_conn() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT id, name, kind, target_url, telegram_chat_id, enabled, created_at, "
-                    "CASE WHEN telegram_bot_token <> '' THEN 1 ELSE 0 END AS has_bot_token "
-                    "FROM channels ORDER BY id DESC")
-        rows = _rows_to_dicts(cur.fetchall())
-        for r in rows:
-            _normalize_bool(r, "enabled")
-            r["has_bot_token"] = bool(r.get("has_bot_token"))
-        return rows
-
-
-def get_channel(channel_id: int) -> dict[str, Any] | None:
-    with get_conn() as conn:
-        cur = conn.cursor()
-        cur.execute(f"SELECT * FROM channels WHERE id = {_p()}", (channel_id,))
-        row = _row_to_dict(cur.fetchone())
-        if row:
-            _normalize_bool(row, "enabled")
-        return row
-
-
-def create_channel(
-    name: str,
-    kind: str,
-    target_url: str = "",
-    telegram_bot_token: str = "",
-    telegram_chat_id: str = "",
-) -> dict[str, Any]:
-    now = utcnow_iso()
-    enabled_val: Any = True if settings.is_postgres else 1
-    with get_conn() as conn:
-        cur = conn.cursor()
-        if settings.is_postgres:
-            cur.execute(
-                f"INSERT INTO channels (name, kind, target_url, telegram_bot_token, telegram_chat_id, enabled, created_at) "
-                f"VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}) RETURNING id",
-                (name, kind, target_url, telegram_bot_token, telegram_chat_id, enabled_val, now),
-            )
-            cid = cur.fetchone()["id"]
-        else:
-            cur.execute(
-                f"INSERT INTO channels (name, kind, target_url, telegram_bot_token, telegram_chat_id, enabled, created_at) "
-                f"VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()})",
-                (name, kind, target_url, telegram_bot_token, telegram_chat_id, enabled_val, now),
-            )
-            cid = cur.lastrowid
-    ch = get_channel(int(cid))
-    assert ch is not None
-    ch["has_bot_token"] = bool(ch.pop("telegram_bot_token", ""))
-    return ch
-
-
-def delete_channel(channel_id: int) -> bool:
-    with get_conn() as conn:
-        cur = conn.cursor()
-        cur.execute(f"DELETE FROM channels WHERE id = {_p()}", (channel_id,))
-        return cur.rowcount > 0
-
-
-# --- Alerts ---
-
-def list_alerts() -> list[dict[str, Any]]:
-    with get_conn() as conn:
-        cur = conn.cursor()
         cur.execute(
-            """
-            SELECT a.*, c.name AS channel_name, c.kind AS channel_kind
-            FROM alerts a
-            LEFT JOIN channels c ON a.channel_id = c.id
-            ORDER BY a.id DESC
+            f"""
+            CREATE TABLE IF NOT EXISTS scan_cycles (
+                id {id_col},
+                ran_at TEXT NOT NULL,
+                checked INTEGER NOT NULL,
+                triggered INTEGER NOT NULL,
+                sent INTEGER NOT NULL,
+                suppressed INTEGER NOT NULL,
+                skipped_closed INTEGER NOT NULL,
+                errors INTEGER NOT NULL,
+                delivery_status TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT ''
+            )
             """
         )
-        rows = _rows_to_dicts(cur.fetchall())
-        for r in rows:
-            _normalize_bool(r, "enabled")
-        return rows
 
 
-def get_alert(alert_id: int) -> dict[str, Any] | None:
+def save_snapshot(row: dict[str, Any]) -> None:
+    rules = row.get("triggered_rules") or []
+    if not isinstance(rules, str):
+        rules = json.dumps(rules)
+    values = (
+        row["symbol"],
+        row["group_name"],
+        row.get("currency") or "USD",
+        row.get("price"),
+        row.get("pct_change_1d"),
+        row.get("pct_change_5d"),
+        row.get("pct_change_10d"),
+        row.get("consecutive_up_days"),
+        row.get("rsi_14"),
+        row.get("volume_ratio_20d"),
+        row.get("pct_from_52w_high"),
+        row.get("pct_from_20d_high"),
+        row.get("pct_above_sma20"),
+        1 if row.get("above_upper_band") else 0,
+        row.get("overheat_score"),
+        1 if row.get("triggered") else 0,
+        rules,
+        row.get("status") or "ok",
+        row.get("suppress_reason") or "",
+        row.get("last_error") or "",
+        row.get("scanned_at") or utcnow_iso(),
+    )
+    placeholders = ", ".join([_p()] * 21)
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
             f"""
-            SELECT a.*, c.name AS channel_name, c.kind AS channel_kind
-            FROM alerts a
-            LEFT JOIN channels c ON a.channel_id = c.id
-            WHERE a.id = {_p()}
+            INSERT INTO symbol_snapshots (
+                symbol, group_name, currency, price, pct_change_1d, pct_change_5d, pct_change_10d,
+                consecutive_up_days, rsi_14, volume_ratio_20d, pct_from_52w_high, pct_from_20d_high,
+                pct_above_sma20, above_upper_band, overheat_score, triggered, triggered_rules,
+                status, suppress_reason, last_error, scanned_at
+            ) VALUES ({placeholders})
+            ON CONFLICT(symbol) DO UPDATE SET
+                group_name = excluded.group_name,
+                currency = excluded.currency,
+                price = excluded.price,
+                pct_change_1d = excluded.pct_change_1d,
+                pct_change_5d = excluded.pct_change_5d,
+                pct_change_10d = excluded.pct_change_10d,
+                consecutive_up_days = excluded.consecutive_up_days,
+                rsi_14 = excluded.rsi_14,
+                volume_ratio_20d = excluded.volume_ratio_20d,
+                pct_from_52w_high = excluded.pct_from_52w_high,
+                pct_from_20d_high = excluded.pct_from_20d_high,
+                pct_above_sma20 = excluded.pct_above_sma20,
+                above_upper_band = excluded.above_upper_band,
+                overheat_score = excluded.overheat_score,
+                triggered = excluded.triggered,
+                triggered_rules = excluded.triggered_rules,
+                status = excluded.status,
+                suppress_reason = excluded.suppress_reason,
+                last_error = excluded.last_error,
+                scanned_at = excluded.scanned_at
             """,
-            (alert_id,),
+            values,
         )
-        row = _row_to_dict(cur.fetchone())
-        if row:
-            _normalize_bool(row, "enabled")
-        return row
 
 
-def create_alert(
-    symbol: str,
-    asset_type: str,
-    condition: str,
-    threshold: float,
-    cooldown_minutes: int,
-    channel_id: int | None,
-    note: str = "",
-) -> dict[str, Any]:
-    now = utcnow_iso()
-    enabled_val: Any = True if settings.is_postgres else 1
+def mark_market_closed(symbol: str, group_name: str, currency: str, scanned_at: str) -> None:
     with get_conn() as conn:
         cur = conn.cursor()
-        if settings.is_postgres:
+        cur.execute(f"SELECT symbol FROM symbol_snapshots WHERE symbol = {_p()}", (symbol,))
+        existing = cur.fetchone()
+        if existing:
             cur.execute(
-                f"INSERT INTO alerts (symbol, asset_type, condition, threshold, cooldown_minutes, channel_id, note, enabled, created_at) "
-                f"VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}) RETURNING id",
-                (symbol.upper(), asset_type, condition, threshold, cooldown_minutes, channel_id, note, enabled_val, now),
+                f"""
+                UPDATE symbol_snapshots
+                SET group_name = {_p()}, currency = {_p()}, status = {_p()},
+                    triggered = 0, suppress_reason = '', last_error = '', scanned_at = {_p()}
+                WHERE symbol = {_p()}
+                """,
+                (group_name, currency, "market_closed", scanned_at, symbol),
             )
-            aid = cur.fetchone()["id"]
-        else:
-            cur.execute(
-                f"INSERT INTO alerts (symbol, asset_type, condition, threshold, cooldown_minutes, channel_id, note, enabled, created_at) "
-                f"VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()})",
-                (symbol.upper(), asset_type, condition, threshold, cooldown_minutes, channel_id, note, enabled_val, now),
-            )
-            aid = cur.lastrowid
-    row = get_alert(int(aid))
-    assert row is not None
-    return row
+            return
+        cur.execute(
+            f"""
+            INSERT INTO symbol_snapshots (
+                symbol, group_name, currency, status, triggered, triggered_rules,
+                suppress_reason, last_error, scanned_at
+            ) VALUES ({_p()}, {_p()}, {_p()}, {_p()}, 0, '[]', '', '', {_p()})
+            """,
+            (symbol, group_name, currency, "market_closed", scanned_at),
+        )
 
 
-def update_alert_enabled(alert_id: int, enabled: bool) -> dict[str, Any] | None:
-    val: Any = enabled if settings.is_postgres else (1 if enabled else 0)
+def set_suppress_reason(symbol: str, reason: str) -> None:
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute(f"UPDATE alerts SET enabled = {_p()} WHERE id = {_p()}", (val, alert_id))
-        if cur.rowcount == 0:
-            return None
-    return get_alert(alert_id)
+        cur.execute(
+            f"UPDATE symbol_snapshots SET suppress_reason = {_p()} WHERE symbol = {_p()}",
+            (reason, symbol),
+        )
 
 
-def update_alert_snapshot(
-    alert_id: int,
+def list_snapshots() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT * FROM symbol_snapshots
+            ORDER BY overheat_score IS NULL, overheat_score DESC, symbol ASC
+            """
+        )
+        rows = _rows(cur.fetchall())
+    for row in rows:
+        row["triggered"] = _flag(row.get("triggered"))
+        row["above_upper_band"] = _flag(row.get("above_upper_band"))
+        try:
+            row["triggered_rules"] = json.loads(row.get("triggered_rules") or "[]")
+        except json.JSONDecodeError:
+            row["triggered_rules"] = []
+    return rows
+
+
+def get_cooldown(symbol: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(f"SELECT * FROM symbol_cooldowns WHERE symbol = {_p()}", (symbol,))
+        return _row(cur.fetchone())
+
+
+def list_cooldowns() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM symbol_cooldowns ORDER BY last_alert_at DESC")
+        return _rows(cur.fetchall())
+
+
+def set_cooldown(symbol: str, price: float, alerted_at: str, alert_id: str) -> None:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            f"""
+            INSERT INTO symbol_cooldowns (symbol, last_alert_price, last_alert_at, last_alert_id)
+            VALUES ({_p()}, {_p()}, {_p()}, {_p()})
+            ON CONFLICT(symbol) DO UPDATE SET
+                last_alert_price = excluded.last_alert_price,
+                last_alert_at = excluded.last_alert_at,
+                last_alert_id = excluded.last_alert_id
+            """,
+            (symbol, price, alerted_at, alert_id),
+        )
+
+
+def count_wakes(start_iso: str, end_iso: str) -> int:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM webhook_deliveries
+            WHERE counts_as_wake = 1 AND created_at >= {_p()} AND created_at < {_p()}
+            """,
+            (start_iso, end_iso),
+        )
+        row = _row(cur.fetchone())
+        return int(row["cnt"]) if row else 0
+
+
+def record_delivery(
     *,
-    last_price: float | None = None,
-    last_change_24h: float | None = None,
-    last_rsi: float | None = None,
-    last_error: str = "",
-    triggered: bool = False,
-) -> None:
-    now = utcnow_iso()
-    with get_conn() as conn:
-        cur = conn.cursor()
-        if triggered:
-            cur.execute(
-                f"""
-                UPDATE alerts
-                SET last_price = {_p()}, last_change_24h = {_p()}, last_rsi = {_p()},
-                    last_checked_at = {_p()}, last_triggered_at = {_p()},
-                    last_error = {_p()}, trigger_count = trigger_count + 1
-                WHERE id = {_p()}
-                """,
-                (last_price, last_change_24h, last_rsi, now, now, last_error, alert_id),
-            )
-        else:
-            cur.execute(
-                f"""
-                UPDATE alerts
-                SET last_price = {_p()}, last_change_24h = {_p()}, last_rsi = {_p()},
-                    last_checked_at = {_p()}, last_error = {_p()}
-                WHERE id = {_p()}
-                """,
-                (last_price, last_change_24h, last_rsi, now, last_error, alert_id),
-            )
-
-
-def delete_alert(alert_id: int) -> bool:
-    with get_conn() as conn:
-        cur = conn.cursor()
-        cur.execute(f"DELETE FROM alerts WHERE id = {_p()}", (alert_id,))
-        return cur.rowcount > 0
-
-
-# --- Events ---
-
-def record_event(
-    alert_id: int,
-    symbol: str,
-    condition: str,
-    threshold: float,
-    observed_value: float,
-    price: float | None,
-    message: str,
-    channel_name: str,
+    alert_id: str,
+    event_type: str,
+    summary: str,
+    payload: dict[str, Any],
+    signal_count: int,
     delivered: bool,
+    counts_as_wake: bool,
     delivery_status: str,
+    attempts: int,
+    created_at: str,
 ) -> None:
-    now = utcnow_iso()
-    deliv_val: Any = delivered if settings.is_postgres else (1 if delivered else 0)
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
             f"""
-            INSERT INTO alert_events
-                (alert_id, symbol, condition, threshold, observed_value, price, message, channel_name, delivered, delivery_status, created_at)
-            VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()})
+            INSERT INTO webhook_deliveries (
+                alert_id, event_type, summary, payload_json, signal_count,
+                delivered, counts_as_wake, delivery_status, attempts, created_at
+            ) VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()})
             """,
-            (alert_id, symbol, condition, threshold, observed_value, price, message, channel_name, deliv_val, delivery_status, now),
+            (
+                alert_id,
+                event_type,
+                summary,
+                json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                signal_count,
+                1 if delivered else 0,
+                1 if counts_as_wake else 0,
+                delivery_status,
+                attempts,
+                created_at,
+            ),
         )
 
 
-def list_events(limit: int = 50) -> list[dict[str, Any]]:
+def upsert_cap_delivery(
+    *,
+    alert_id: str,
+    event_type: str,
+    summary: str,
+    payload: dict[str, Any],
+    signal_count: int,
+    created_at: str,
+    day_start: str,
+) -> None:
+    """Keep one daily-cap row per local day instead of one per scan."""
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute(f"SELECT * FROM alert_events ORDER BY id DESC LIMIT {_p()}", (max(1, min(limit, 200)),))
-        rows = _rows_to_dicts(cur.fetchall())
-        for r in rows:
-            _normalize_bool(r, "delivered")
-        return rows
+        cur.execute(
+            f"""
+            SELECT id FROM webhook_deliveries
+            WHERE delivery_status = {_p()} AND created_at >= {_p()}
+            ORDER BY id DESC LIMIT 1
+            """,
+            ("suppressed_daily_cap", day_start),
+        )
+        existing = _row(cur.fetchone())
+        payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+        if existing:
+            cur.execute(
+                f"""
+                UPDATE webhook_deliveries
+                SET alert_id = {_p()}, event_type = {_p()}, summary = {_p()},
+                    payload_json = {_p()}, signal_count = {_p()}, created_at = {_p()}
+                WHERE id = {_p()}
+                """,
+                (alert_id, event_type, summary, payload_json, signal_count, created_at, existing["id"]),
+            )
+            return
+        cur.execute(
+            f"""
+            INSERT INTO webhook_deliveries (
+                alert_id, event_type, summary, payload_json, signal_count,
+                delivered, counts_as_wake, delivery_status, attempts, created_at
+            ) VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}, 0, 0, {_p()}, 0, {_p()})
+            """,
+            (alert_id, event_type, summary, payload_json, signal_count, "suppressed_daily_cap", created_at),
+        )
+
+
+def list_deliveries(limit: int = 30) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 200))
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(f"SELECT * FROM webhook_deliveries ORDER BY id DESC LIMIT {_p()}", (limit,))
+        rows = _rows(cur.fetchall())
+    for row in rows:
+        row["delivered"] = _flag(row.get("delivered"))
+        row["counts_as_wake"] = _flag(row.get("counts_as_wake"))
+        try:
+            row["payload"] = json.loads(row.get("payload_json") or "{}")
+        except json.JSONDecodeError:
+            row["payload"] = {}
+    return rows
+
+
+def record_cycle(summary: dict[str, Any]) -> None:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            f"""
+            INSERT INTO scan_cycles (
+                ran_at, checked, triggered, sent, suppressed, skipped_closed, errors,
+                delivery_status, summary
+            ) VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()}, {_p()})
+            """,
+            (
+                summary["ran_at"],
+                summary["checked"],
+                summary["triggered"],
+                summary["sent"],
+                summary["suppressed"],
+                summary["skipped_closed"],
+                summary["errors"],
+                summary.get("delivery_status") or "",
+                summary.get("summary") or "",
+            ),
+        )
+
+
+def latest_cycle() -> dict[str, Any] | None:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM scan_cycles ORDER BY id DESC LIMIT 1")
+        return _row(cur.fetchone())
 
 
 def db_health() -> dict[str, Any]:
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) AS cnt FROM alerts")
-        alerts_count = int(_row_to_dict(cur.fetchone())["cnt"])
-        cur.execute("SELECT COUNT(*) AS cnt FROM channels")
-        channels_count = int(_row_to_dict(cur.fetchone())["cnt"])
-        cur.execute("SELECT COUNT(*) AS cnt FROM alert_events")
-        events_count = int(_row_to_dict(cur.fetchone())["cnt"])
+        cur.execute("SELECT COUNT(*) AS cnt FROM symbol_snapshots")
+        snapshots = int(_row(cur.fetchone())["cnt"])
+        cur.execute("SELECT COUNT(*) AS cnt FROM webhook_deliveries")
+        deliveries = int(_row(cur.fetchone())["cnt"])
+        cur.execute("SELECT COUNT(*) AS cnt FROM symbol_cooldowns")
+        cooldowns = int(_row(cur.fetchone())["cnt"])
     return {
-        "engine": "postgres" if settings.is_postgres else "sqlite",
-        "alerts": alerts_count,
-        "channels": channels_count,
-        "events": events_count,
+        "engine": "postgres" if get_settings().is_postgres else "sqlite",
+        "snapshots": snapshots,
+        "deliveries": deliveries,
+        "cooldowns": cooldowns,
     }
-
-
-def _unused_json_helper(v: Any) -> str:
-    return json.dumps(v)

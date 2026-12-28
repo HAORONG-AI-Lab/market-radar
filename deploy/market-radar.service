@@ -1,0 +1,19 @@
+[Unit]
+Description=Market Radar emotional-rally monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Create this user first: sudo useradd --system --home /opt/market-radar --shell /usr/sbin/nologin marketradar
+User=marketradar
+Group=marketradar
+WorkingDirectory=/opt/market-radar
+EnvironmentFile=/opt/market-radar/.env
+ExecStart=/opt/market-radar/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

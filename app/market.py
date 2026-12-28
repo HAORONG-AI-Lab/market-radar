@@ -1,165 +1,142 @@
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from typing import Any
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import httpx
 
-from app.config import settings
+from app.config import get_settings
+from app.models import PriceSeries
 
-# Common ticker -> CoinGecko ID map for zero-config crypto lookups
-COINGECKO_IDS: dict[str, str] = {
-    "BTC": "bitcoin",
-    "ETH": "ethereum",
-    "SOL": "solana",
-    "BNB": "binancecoin",
-    "XRP": "ripple",
-    "ADA": "cardano",
-    "DOGE": "dogecoin",
-    "AVAX": "avalanche-2",
-    "DOT": "polkadot",
-    "LINK": "chainlink",
-    "MATIC": "matic-network",
-    "POL": "polygon-ecosystem-token",
-    "LTC": "litecoin",
-    "UNI": "uniswap",
-    "ARB": "arbitrum",
-    "OP": "optimism",
-    "SUI": "sui",
-    "NEAR": "near",
-    "TRX": "tron",
-    "SHIB": "shiba-inu",
-}
+YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+USER_AGENT = "MarketRadar/2.0 (self-hosted; free Yahoo Finance chart data)"
 
 
-@dataclass
-class Quote:
-    symbol: str
-    asset_type: str
-    price: float
-    change_24h: float | None
-    rsi_14: float | None
-    source: str
-    fetched_at: float
-
-
-_quote_cache: dict[tuple[str, str], Quote] = {}
-_CACHE_TTL_SECONDS = 30.0
-
-
-def compute_rsi(closes: list[float], period: int = 14) -> float | None:
-    if len(closes) < period + 1:
-        return None
-    gains = 0.0
-    losses = 0.0
-    for i in range(1, period + 1):
-        delta = closes[i] - closes[i - 1]
-        if delta >= 0:
-            gains += delta
-        else:
-            losses += -delta
-    avg_gain = gains / period
-    avg_loss = losses / period
-    for i in range(period + 1, len(closes)):
-        delta = closes[i] - closes[i - 1]
-        gain = delta if delta > 0 else 0.0
-        loss = -delta if delta < 0 else 0.0
-        avg_gain = (avg_gain * (period - 1) + gain) / period
-        avg_loss = (avg_loss * (period - 1) + loss) / period
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return round(100.0 - (100.0 / (1.0 + rs)), 2)
-
-
-async def _fetch_yahoo_chart(client: httpx.AsyncClient, yahoo_symbol: str, asset_type: str, display_symbol: str) -> Quote:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
-    params = {"interval": "1h", "range": "7d"}
-    headers = {"User-Agent": "MarketPulse/1.0 (self-hosted alert hub)"}
-    resp = await client.get(url, params=params, headers=headers)
-    resp.raise_for_status()
-    data: dict[str, Any] = resp.json()
-    results = data.get("chart", {}).get("result") or []
+def parse_yahoo_chart(payload: dict[str, Any], symbol: str) -> PriceSeries:
+    chart = payload.get("chart") or {}
+    results = chart.get("result") or []
     if not results:
-        raise ValueError(f"No market data returned for {display_symbol}")
+        err = chart.get("error") or "empty result"
+        raise ValueError(f"No market data for {symbol}: {err}")
     result = results[0]
     meta = result.get("meta") or {}
-    price = meta.get("regularMarketPrice")
-    prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
-    quote_block = (result.get("indicators", {}).get("quote") or [{}])[0]
-    raw_closes = quote_block.get("close") or []
-    closes = [float(c) for c in raw_closes if c is not None]
+    quote_block = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+    closes_raw = quote_block.get("close") or []
+    highs_raw = quote_block.get("high") or []
+    lows_raw = quote_block.get("low") or []
+    volumes_raw = quote_block.get("volume") or []
 
-    if price is None:
-        if not closes:
-            raise ValueError(f"Missing price for {display_symbol}")
-        price = closes[-1]
-    price_f = float(price)
-
-    change_24h: float | None = None
-    if prev_close:
-        prev_f = float(prev_close)
-        if prev_f > 0:
-            change_24h = round(((price_f - prev_f) / prev_f) * 100.0, 2)
-    elif len(closes) >= 25 and closes[-25] > 0:
-        change_24h = round(((price_f - closes[-25]) / closes[-25]) * 100.0, 2)
-
-    rsi = compute_rsi(closes, 14)
-    return Quote(
-        symbol=display_symbol.upper(),
-        asset_type=asset_type,
-        price=round(price_f, 6 if price_f < 1 else 2),
-        change_24h=change_24h,
-        rsi_14=rsi,
-        source="yahoo_finance",
-        fetched_at=time.time(),
-    )
-
-
-async def _fetch_coingecko_simple(client: httpx.AsyncClient, symbol: str) -> Quote:
-    sym = symbol.upper()
-    cg_id = COINGECKO_IDS.get(sym, sym.lower())
-    url = "https://api.coingecko.com/api/v3/simple/price"
-    params = {"ids": cg_id, "vs_currencies": "usd", "include_24hr_change": "true"}
-    resp = await client.get(url, params=params)
-    resp.raise_for_status()
-    data = resp.json()
-    if cg_id not in data or "usd" not in data[cg_id]:
-        raise ValueError(f"Crypto symbol '{sym}' not found on CoinGecko")
-    entry = data[cg_id]
-    price_f = float(entry["usd"])
-    chg = entry.get("usd_24h_change")
-    return Quote(
-        symbol=sym,
-        asset_type="crypto",
-        price=round(price_f, 6 if price_f < 1 else 2),
-        change_24h=round(float(chg), 2) if chg is not None else None,
-        rsi_14=None,
-        source="coingecko",
-        fetched_at=time.time(),
-    )
-
-
-async def fetch_quote(symbol: str, asset_type: str = "stock", force: bool = False) -> Quote:
-    sym = symbol.upper().strip()
-    atype = "crypto" if asset_type == "crypto" else "stock"
-    key = (sym, atype)
-    now = time.time()
-    cached = _quote_cache.get(key)
-    if not force and cached and (now - cached.fetched_at) < _CACHE_TTL_SECONDS:
-        return cached
-
-    async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
-        if atype == "crypto":
-            # Prefer Yahoo Finance {SYM}-USD so we also get hourly closes for RSI(14),
-            # falling back to CoinGecko simple price if Yahoo fails.
-            try:
-                quote = await _fetch_yahoo_chart(client, f"{sym}-USD", "crypto", sym)
-            except Exception:
-                quote = await _fetch_coingecko_simple(client, sym)
+    timestamps = result.get("timestamp") or []
+    closes: list[float] = []
+    highs: list[float] = []
+    lows: list[float] = []
+    volumes: list[float] = []
+    bar_dates: list[date | None] = []
+    tz = _exchange_tz(meta)
+    for i, close in enumerate(closes_raw):
+        if close is None:
+            continue
+        close_f = float(close)
+        high = highs_raw[i] if i < len(highs_raw) and highs_raw[i] is not None else close_f
+        low = lows_raw[i] if i < len(lows_raw) and lows_raw[i] is not None else close_f
+        volume = volumes_raw[i] if i < len(volumes_raw) and volumes_raw[i] is not None else 0.0
+        closes.append(close_f)
+        highs.append(float(high))
+        lows.append(float(low))
+        volumes.append(float(volume))
+        if i < len(timestamps) and timestamps[i] is not None:
+            bar_dates.append(datetime.fromtimestamp(int(timestamps[i]), tz).date())
         else:
-            quote = await _fetch_yahoo_chart(client, sym, "stock", sym)
+            bar_dates.append(None)
 
-    _quote_cache[key] = quote
-    return quote
+    if not closes:
+        raise ValueError(f"No daily closes returned for {symbol}")
+
+    live = meta.get("regularMarketPrice")
+    live_f = float(live) if live is not None else None
+    session_volume = meta.get("regularMarketVolume")
+    session_date = None
+    market_time = meta.get("regularMarketTime")
+    if market_time is not None:
+        session_date = datetime.fromtimestamp(int(market_time), tz).date()
+
+    previous_close = _previous_session_close(closes, bar_dates, session_date, meta)
+
+    if live_f is not None:
+        last_date = bar_dates[-1] if bar_dates else None
+        if session_date is not None and last_date is not None and last_date < session_date:
+            # Today's bar is not in the chart yet. Append it so lookbacks include the live price.
+            closes.append(live_f)
+            highs.append(live_f)
+            lows.append(live_f)
+            volumes.append(float(session_volume) if session_volume is not None else 0.0)
+        else:
+            closes[-1] = live_f
+            highs[-1] = max(highs[-1], live_f)
+            if session_volume is not None:
+                volumes[-1] = float(session_volume)
+
+    currency = str(meta.get("currency") or "").strip().upper()
+    return PriceSeries(
+        symbol=symbol.upper(),
+        currency=currency,
+        closes=closes,
+        highs=highs,
+        lows=lows,
+        volumes=volumes,
+        previous_close=previous_close,
+        source="yahoo_finance",
+    )
+
+
+def _exchange_tz(meta: dict[str, Any]):
+    name = str(meta.get("exchangeTimezoneName") or "UTC")
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return timezone.utc
+
+
+def _previous_session_close(
+    closes: list[float],
+    bar_dates: list[date | None],
+    session_date: date | None,
+    meta: dict[str, Any],
+) -> float | None:
+    """Close of the session before the latest one.
+
+    Yahoo's chart endpoint often omits ``previousClose``. ``chartPreviousClose``
+    is the close before the requested range, which for ``range=1y`` is about a
+    year ago, so it must not be used as yesterday's close.
+    """
+    official = meta.get("previousClose")
+    if official is not None:
+        return float(official)
+
+    last_date = bar_dates[-1] if bar_dates else None
+    if session_date is not None and last_date is not None and last_date < session_date:
+        # Latest printed bar is the previous session; the live quote is newer.
+        return closes[-1]
+    if len(closes) >= 2:
+        return closes[-2]
+    return None
+
+
+async def fetch_price_series(symbol: str, *, client: httpx.AsyncClient | None = None) -> PriceSeries:
+    sym = symbol.upper().strip()
+    url = YAHOO_CHART.format(symbol=quote(sym, safe=".-^"))
+    params = {"interval": "1d", "range": "1y", "events": "div,splits"}
+    headers = {"User-Agent": USER_AGENT}
+    owns_client = client is None
+    if client is None:
+        client = httpx.AsyncClient(timeout=get_settings().request_timeout_seconds)
+    try:
+        resp = await client.get(url, params=params, headers=headers)
+        resp.raise_for_status()
+        series = parse_yahoo_chart(resp.json(), sym)
+        return series
+    finally:
+        if owns_client:
+            await client.aclose()

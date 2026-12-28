@@ -2,11 +2,16 @@ __pycache__/
 *.pyc
 *.pyo
 .env
+config.yaml
 *.db
 *.sqlite
 *.sqlite3
+*.log
+logs/
+data/
 .git/
 .pytest_cache/
 .ruff_cache/
 .venv/
 venv/
+tests/
