@@ -16,11 +16,18 @@ market_hours:
 
 scan:
   interval_seconds: 300
-  # After a symbol alerts, stay quiet for this many hours...
+  # After a rally alert, stay quiet for this many hours...
   cooldown_hours: 24
   # ...unless price rises at least this many percent above the last alerted price.
   step_up_pct: 3.0
-  # Maximum successful webhook wakes per local calendar day. 0 means unlimited.
+  # After a panic-drop alert, stay quiet longer so a multi-day washout does not
+  # wake the agent every session.
+  panic_cooldown_hours: 120
+  # During panic cooldown, re-alert only if price falls at least this many
+  # percent below the last panic-alerted price.
+  step_down_pct: 5.0
+  # Maximum successful webhook wakes per local calendar day, shared by rally
+  # and panic deliveries. 0 means unlimited.
   max_wakes_per_day: 5
 
 webhook:
@@ -55,9 +62,15 @@ groups:
       near_20d_high_pct: 0.5
     panic_drop:
       enabled: false
-      pct_change_1d: -3.0
-      pct_change_5d: -6.0
+      pct_change_1d: -2.5
+      crash_1d: -4.0
+      pct_change_5d: -5.5
+      pct_change_10d: -8.0
+      consecutive_down_days: 4
       rsi_14: 30
+      volume_ratio_20d: 1.6
+      pct_below_sma20: 3.0
+      drawdown_20d_pct: 6.0
 
   growth_stock:
     description: Higher-volatility single stocks.
@@ -79,9 +92,15 @@ groups:
       near_20d_high_pct: 1.0
     panic_drop:
       enabled: false
-      pct_change_1d: -6.0
-      pct_change_5d: -10.0
-      rsi_14: 30
+      pct_change_1d: -6.5
+      crash_1d: -10.0
+      pct_change_5d: -11.0
+      pct_change_10d: -16.0
+      consecutive_down_days: 5
+      rsi_14: 28
+      volume_ratio_20d: 1.8
+      pct_below_sma20: 7.5
+      drawdown_20d_pct: 12.0
 
   crypto:
     description: Crypto pairs. Scanned 24/7.
@@ -103,6 +122,40 @@ groups:
       near_20d_high_pct: 1.5
     panic_drop:
       enabled: false
-      pct_change_1d: -8.0
+      pct_change_1d: -8.5
+      crash_1d: -12.0
       pct_change_5d: -15.0
-      rsi_14: 30
+      pct_change_10d: -22.0
+      consecutive_down_days: 5
+      rsi_14: 26
+      volume_ratio_20d: 1.8
+      pct_below_sma20: 11.0
+      drawdown_20d_pct: 16.0
+
+  crypto_equity:
+    description: Crypto-linked equities. Wider bands than growth stocks; cash session only.
+    market_hours_only: true
+    symbols:
+      - symbol: COIN
+        currency: USD
+    thresholds:
+      pct_change_1d: 5.0
+      pct_change_5d: 10.0
+      pct_change_10d: 16.0
+      consecutive_up_days: 4
+      rsi_14: 70
+      volume_ratio_20d: 1.5
+      pct_above_sma20: 6.5
+      near_52w_high_pct: 2.5
+      near_20d_high_pct: 1.2
+    panic_drop:
+      enabled: false
+      pct_change_1d: -7.5
+      crash_1d: -11.0
+      pct_change_5d: -13.0
+      pct_change_10d: -19.0
+      consecutive_down_days: 5
+      rsi_14: 27
+      volume_ratio_20d: 1.8
+      pct_below_sma20: 9.0
+      drawdown_20d_pct: 14.0

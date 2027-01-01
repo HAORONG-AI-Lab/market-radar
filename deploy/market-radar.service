@@ -1,5 +1,5 @@
 [Unit]
-Description=Market Radar emotional-rally monitor
+Description=Market Radar emotional-rally and panic-drop monitor
 After=network-online.target
 Wants=network-online.target
 

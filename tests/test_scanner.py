@@ -8,7 +8,7 @@ from app.scanner import run_scan
 from app.webhook import DeliveryResult
 
 
-def _write_config(path, *, cooldown_hours=24, max_wakes=5, symbols=None):
+def _write_config(path, *, cooldown_hours=24, max_wakes=5, symbols=None, panic=False, panic_cooldown_hours=120):
     symbols = symbols or [("TSLA", "growth_stock", True), ("BTC-USD", "crypto", False)]
     groups: dict[str, list] = {}
     hours = {}
@@ -26,6 +26,8 @@ def _write_config(path, *, cooldown_hours=24, max_wakes=5, symbols=None):
         "  interval_seconds: 300",
         f"  cooldown_hours: {cooldown_hours}",
         "  step_up_pct: 3.0",
+        f"  panic_cooldown_hours: {panic_cooldown_hours}",
+        "  step_down_pct: 5.0",
         f"  max_wakes_per_day: {max_wakes}",
         "webhook:",
         '  url: ""',
@@ -45,6 +47,16 @@ def _write_config(path, *, cooldown_hours=24, max_wakes=5, symbols=None):
             lines.append("    thresholds:")
             lines.append("      pct_change_1d: 4.0")
             lines.append("      pct_change_5d: 8.0")
+        lines.append("    panic_drop:")
+        lines.append(f"      enabled: {'true' if panic else 'false'}")
+        lines.append("      pct_change_1d: -6.5")
+        lines.append("      crash_1d: -10.0")
+        lines.append("      pct_change_5d: -11.0")
+        lines.append("      pct_change_10d: -16.0")
+        lines.append("      rsi_14: 28")
+        lines.append("      volume_ratio_20d: 1.8")
+        lines.append("      pct_below_sma20: 7.5")
+        lines.append("      drawdown_20d_pct: 12.0")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -69,6 +81,23 @@ class Recorder:
     async def __call__(self, payload, settings):
         self.payloads.append(payload)
         return DeliveryResult(True, "HTTP 200", 1, b"{}", {})
+
+
+def _crash_series(symbol: str, price: float = 88.0, previous: float = 100.0) -> PriceSeries:
+    # Grind lower so RSI is oversold, then a capitulation print.
+    closes = [120.0 - i * 0.8 for i in range(24)] + [price]
+    highs = [c + 0.4 for c in closes]
+    volumes = [1_000_000.0] * 24 + [2_400_000.0]
+    return PriceSeries(
+        symbol=symbol,
+        currency="USD",
+        closes=closes,
+        highs=highs,
+        lows=[c - 0.4 for c in closes],
+        volumes=volumes,
+        previous_close=previous,
+        source="fixture",
+    )
 
 
 def _setup(tmp_path, monkeypatch, **cfg_kwargs):
@@ -237,3 +266,92 @@ def test_quiet_symbol_does_not_wake(tmp_path, monkeypatch):
     assert result["sent"] == 0
     assert recorder.payloads == []
     assert result["delivery_status"] == "no signals"
+
+
+def test_panic_drop_sends_distinct_event_type(tmp_path, monkeypatch):
+    cfg = _setup(tmp_path, monkeypatch, panic=True, symbols=[("TSLA", "growth_stock", True)])
+    recorder = Recorder()
+
+    async def fetcher(symbol: str) -> PriceSeries:
+        return _crash_series(symbol, price=88.0, previous=100.0)
+
+    result = asyncio.run(run_scan(now=OPEN, fetcher=fetcher, deliver=recorder, config=cfg))
+    assert result["triggered"] == 1
+    assert result["sent"] == 1
+    payload = recorder.payloads[0]
+    assert payload["event_type"] == "panic_drop_batch"
+    assert payload["source"] == "market-radar"
+    assert payload["signals"][0]["side"] == "panic"
+    assert payload["signals"][0]["symbol"] == "TSLA"
+    cooldown = db.get_cooldown("TSLA", "panic")
+    assert cooldown is not None
+    assert db.get_cooldown("TSLA", "rally") is None
+
+
+def test_panic_disabled_does_not_wake_on_crash(tmp_path, monkeypatch):
+    cfg = _setup(tmp_path, monkeypatch, panic=False, symbols=[("TSLA", "growth_stock", True)])
+    recorder = Recorder()
+
+    async def fetcher(symbol: str) -> PriceSeries:
+        return _crash_series(symbol, price=88.0, previous=100.0)
+
+    result = asyncio.run(run_scan(now=OPEN, fetcher=fetcher, deliver=recorder, config=cfg))
+    assert result["triggered"] == 0
+    assert result["sent"] == 0
+    assert recorder.payloads == []
+
+
+def test_panic_step_down_rearms_inside_cooldown(tmp_path, monkeypatch):
+    cfg = _setup(
+        tmp_path,
+        monkeypatch,
+        panic=True,
+        panic_cooldown_hours=120,
+        symbols=[("TSLA", "growth_stock", True)],
+    )
+    recorder = Recorder()
+    prices = iter([88.0, 86.0, 83.0])
+
+    async def fetcher(symbol: str) -> PriceSeries:
+        price = next(prices)
+        return _crash_series(symbol, price=price, previous=price / 0.88)
+
+    first = asyncio.run(run_scan(now=OPEN, fetcher=fetcher, deliver=recorder, config=cfg))
+    assert first["sent"] == 1
+    assert recorder.payloads[0]["signals"][0]["price"] == 88.0
+
+    second = asyncio.run(
+        run_scan(now=OPEN + timedelta(hours=2), fetcher=fetcher, deliver=recorder, config=cfg)
+    )
+    assert second["sent"] == 0
+    assert second["suppressed"] == 1
+
+    # 88 * 0.95 = 83.6, so 83 re-arms even inside the 120h panic cooldown.
+    third = asyncio.run(
+        run_scan(now=OPEN + timedelta(hours=4), fetcher=fetcher, deliver=recorder, config=cfg)
+    )
+    assert third["sent"] == 1
+    assert recorder.payloads[1]["event_type"] == "panic_drop_batch"
+    assert recorder.payloads[1]["signals"][0]["price"] == 83.0
+
+
+def test_rally_cooldown_does_not_block_later_panic(tmp_path, monkeypatch):
+    cfg = _setup(tmp_path, monkeypatch, panic=True, symbols=[("TSLA", "growth_stock", True)])
+    recorder = Recorder()
+    mode = {"crash": False}
+
+    async def fetcher(symbol: str) -> PriceSeries:
+        if mode["crash"]:
+            return _crash_series(symbol, price=88.0, previous=100.0)
+        return _series(symbol, 106.0)
+
+    rally = asyncio.run(run_scan(now=OPEN, fetcher=fetcher, deliver=recorder, config=cfg))
+    assert rally["sent"] == 1
+    assert recorder.payloads[0]["event_type"] == "emotional_rally_batch"
+
+    mode["crash"] = True
+    panic = asyncio.run(
+        run_scan(now=OPEN + timedelta(hours=3), fetcher=fetcher, deliver=recorder, config=cfg)
+    )
+    assert panic["sent"] == 1
+    assert recorder.payloads[1]["event_type"] == "panic_drop_batch"

@@ -63,7 +63,11 @@ def signal_payload(signal: Signal) -> dict[str, Any]:
         "rsi_14": _round_opt(signal.rsi_14),
         "volume_ratio_20d": _round_opt(signal.volume_ratio_20d),
         "pct_from_52w_high": _round_opt(signal.pct_from_52w_high),
+        "pct_from_20d_high": _round_opt(signal.pct_from_20d_high),
+        "consecutive_down_days": int(signal.consecutive_down_days),
         "overheat_score": round(float(signal.overheat_score), 1),
+        "panic_score": round(float(signal.panic_score), 1),
+        "side": signal.side,
         "triggered_rules": list(signal.triggered_rules),
     }
 
@@ -78,10 +82,12 @@ def summarize_signals(signals: list[Signal], event_type: str) -> str:
     if not signals:
         return "No signals"
     parts: list[str] = []
+    panic_batch = event_type == "panic_drop_batch"
     for signal in signals[:5]:
         change = signal.pct_change_1d
         change_txt = f"{change:+.1f}% 1d" if change is not None else "1d n/a"
-        parts.append(f"{signal.symbol} {change_txt} (score {signal.overheat_score:.0f})")
+        score = signal.panic_score if panic_batch else signal.overheat_score
+        parts.append(f"{signal.symbol} {change_txt} (score {score:.0f})")
     extra = len(signals) - len(parts)
     if event_type == "panic_drop_batch":
         noun = "drop" if len(signals) == 1 else "drops"
@@ -105,8 +111,11 @@ def build_payload(
     event_type: str | None = None,
     summary: str | None = None,
 ) -> dict[str, Any]:
-    ordered = sorted(signals, key=lambda s: (-s.overheat_score, s.symbol))
-    kind = event_type or event_type_for(ordered)
+    kind = event_type or event_type_for(signals)
+    if kind == "panic_drop_batch":
+        ordered = sorted(signals, key=lambda s: (-s.panic_score, s.symbol))
+    else:
+        ordered = sorted(signals, key=lambda s: (-s.overheat_score, s.symbol))
     stamp = (now or datetime.now(timezone.utc)).isoformat()
     return {
         "alert_id": alert_id or str(uuid.uuid4()),

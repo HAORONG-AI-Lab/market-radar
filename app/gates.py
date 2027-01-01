@@ -52,6 +52,28 @@ def cooldown_decision(
     return True, "cooldown"
 
 
+def panic_cooldown_decision(
+    state: CooldownState | None,
+    now: datetime,
+    price: float,
+    cooldown_hours: float,
+    step_down_pct: float,
+) -> tuple[bool, str]:
+    """Buy-side cooldown. A deeper drop re-arms; a bounce does not.
+
+    reason is "" when a new alert may fire, "step_down" when price falls at
+    least step_down_pct below the last panic alert, and "cooldown" otherwise.
+    """
+    if state is None or cooldown_hours <= 0:
+        return False, ""
+    elapsed = _aware(now) - _aware(state.last_alert_at)
+    if elapsed >= timedelta(hours=cooldown_hours):
+        return False, ""
+    if state.last_alert_price > 0 and price <= state.last_alert_price * (1.0 - step_down_pct / 100.0):
+        return False, "step_down"
+    return True, "cooldown"
+
+
 def wake_allowed(wakes_today: int, max_wakes_per_day: int) -> bool:
     """max_wakes_per_day of 0 means unlimited."""
     if max_wakes_per_day <= 0:

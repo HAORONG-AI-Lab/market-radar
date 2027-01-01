@@ -77,16 +77,26 @@ def test_payload_shape_and_required_fields():
         "rsi_14",
         "volume_ratio_20d",
         "pct_from_52w_high",
+        "pct_from_20d_high",
+        "consecutive_down_days",
         "overheat_score",
+        "panic_score",
+        "side",
         "triggered_rules",
     }
+    assert payload["signals"][0]["side"] == "rally"
     assert set(payload["signals"][0]) == required
 
 
 def test_panic_only_batch_uses_panic_event_type():
-    payload = build_payload([_signal("TSLA", 10, side="panic")])
+    signal = _signal("TSLA", 10, side="panic")
+    signal.panic_score = 74.0
+    signal.pct_change_1d = -8.2
+    payload = build_payload([signal])
     assert payload["event_type"] == "panic_drop_batch"
+    assert payload["signals"][0]["side"] == "panic"
     assert "panic" in payload["summary"]
+    assert "score 74" in payload["summary"]
 
 
 def test_hmac_sha256_signature_matches_known_vector():

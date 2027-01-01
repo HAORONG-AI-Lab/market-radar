@@ -133,8 +133,58 @@ class Thresholds(BaseModel):
 class PanicDrop(BaseModel):
     enabled: bool = False
     pct_change_1d: float = -3.0
+    # Extreme one-day drop that can fire alone. Defaults to 1.5× pct_change_1d.
+    crash_1d: float | None = None
     pct_change_5d: float = -6.0
+    pct_change_10d: float = -9.0
+    consecutive_down_days: int = 4
     rsi_14: float = 30.0
+    volume_ratio_20d: float = 1.6
+    pct_below_sma20: float = 3.0
+    drawdown_20d_pct: float = 6.0
+
+    @field_validator("pct_change_1d", "pct_change_5d", "pct_change_10d")
+    @classmethod
+    def _drop_pct(cls, value: float) -> float:
+        if value >= 0:
+            raise ValueError("panic_drop percent-change thresholds must be negative")
+        return value
+
+    @field_validator("crash_1d")
+    @classmethod
+    def _crash(cls, value: float | None) -> float | None:
+        if value is not None and value >= 0:
+            raise ValueError("panic_drop.crash_1d must be negative")
+        return value
+
+    @field_validator("rsi_14")
+    @classmethod
+    def _rsi(cls, value: float) -> float:
+        if value <= 0 or value >= 50:
+            raise ValueError("panic_drop.rsi_14 must be between 0 and 50")
+        return value
+
+    @field_validator("volume_ratio_20d", "pct_below_sma20", "drawdown_20d_pct")
+    @classmethod
+    def _positive(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("panic_drop volume, SMA stretch, and drawdown thresholds must be > 0")
+        return value
+
+    @field_validator("consecutive_down_days")
+    @classmethod
+    def _down_days(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("panic_drop.consecutive_down_days must be >= 1")
+        return value
+
+    @model_validator(mode="after")
+    def _crash_default(self) -> PanicDrop:
+        crash = self.crash_1d if self.crash_1d is not None else round(self.pct_change_1d * 1.5, 4)
+        if crash > self.pct_change_1d:
+            raise ValueError("panic_drop.crash_1d must be at least as severe as pct_change_1d")
+        self.crash_1d = crash
+        return self
 
 
 class GroupConfig(BaseModel):
@@ -178,6 +228,9 @@ class ScanConfig(BaseModel):
     interval_seconds: int = 300
     cooldown_hours: float = 24.0
     step_up_pct: float = 3.0
+    # Buy-side stays quieter than the sell-side 24h / 3% defaults.
+    panic_cooldown_hours: float = 120.0
+    step_down_pct: float = 5.0
     max_wakes_per_day: int = 5
 
     @field_validator("interval_seconds")
@@ -187,11 +240,11 @@ class ScanConfig(BaseModel):
             raise ValueError("scan.interval_seconds must be >= 15")
         return value
 
-    @field_validator("cooldown_hours", "step_up_pct")
+    @field_validator("cooldown_hours", "step_up_pct", "panic_cooldown_hours", "step_down_pct")
     @classmethod
     def _non_negative(cls, value: float) -> float:
         if value < 0:
-            raise ValueError("cooldown_hours and step_up_pct must be >= 0")
+            raise ValueError("cooldown hours and step percents must be >= 0")
         return value
 
     @field_validator("max_wakes_per_day")

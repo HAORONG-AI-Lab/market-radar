@@ -24,6 +24,17 @@ def consecutive_up_days(closes: list[float]) -> int:
     return count
 
 
+def consecutive_down_days(closes: list[float]) -> int:
+    """Count of trailing sessions whose close is strictly below the prior close."""
+    count = 0
+    for i in range(len(closes) - 1, 0, -1):
+        if closes[i] < closes[i - 1]:
+            count += 1
+        else:
+            break
+    return count
+
+
 def compute_rsi(closes: list[float], period: int = 14) -> float | None:
     """Wilder RSI. A perfectly flat window returns 50 rather than 100."""
     if len(closes) < period + 1:
@@ -123,11 +134,14 @@ def compute_indicators(
         pct_above = (price - mean) / mean * 100.0
 
     above = False
+    below = False
     if upper is not None and mean is not None:
         if std is None or std <= 1e-12:
             above = price > upper + 1e-9
+            below = price < (lower if lower is not None else mean) - 1e-9
         else:
             above = price >= upper - 1e-8
+            below = lower is not None and price <= lower + 1e-8
 
     return Indicators(
         price=price,
@@ -135,12 +149,14 @@ def compute_indicators(
         pct_change_5d=pct_change(closes, 5),
         pct_change_10d=pct_change(closes, 10),
         consecutive_up_days=consecutive_up_days(closes),
+        consecutive_down_days=consecutive_down_days(closes),
         rsi_14=compute_rsi(closes, 14),
         sma_20=mean,
         bb_upper=upper,
         bb_lower=lower,
         pct_above_sma20=pct_above,
         above_upper_band=above,
+        below_lower_band=below,
         volume_ratio_20d=volume_ratio(volumes, 20),
         pct_from_52w_high=pct_from_prior_high(price, highs, 252),
         pct_from_20d_high=pct_from_prior_high(price, highs, 20),
