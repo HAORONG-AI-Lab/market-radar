@@ -15,6 +15,7 @@ from app.gates import (
     cooldown_decision,
     local_day_bounds,
     market_is_open,
+    panic_cooldown_decision,
     wake_allowed,
 )
 from app.indicators import indicators_from_series
@@ -61,6 +62,9 @@ def _signal_from(symbol: str, group: str, currency: str, verdict: Verdict) -> Si
         overheat_score=verdict.overheat_score,
         triggered_rules=list(verdict.triggered_rules),
         side=verdict.side,
+        panic_score=verdict.panic_score,
+        consecutive_down_days=ind.consecutive_down_days,
+        pct_from_20d_high=ind.pct_from_20d_high,
     )
 
 
@@ -91,8 +95,10 @@ def _snapshot_row(
         "pct_above_sma20": _round_opt(ind.pct_above_sma20),
         "above_upper_band": ind.above_upper_band,
         "overheat_score": verdict.overheat_score,
+        "panic_score": verdict.panic_score,
         "triggered": verdict.triggered,
         "triggered_rules": verdict.triggered_rules,
+        "side": verdict.side,
         "status": "ok",
         "suppress_reason": suppress_reason,
         "last_error": "",
@@ -100,8 +106,8 @@ def _snapshot_row(
     }
 
 
-def _cooldown_state(symbol: str) -> CooldownState | None:
-    row = db.get_cooldown(symbol)
+def _cooldown_state(symbol: str, side: str = "rally") -> CooldownState | None:
+    row = db.get_cooldown(symbol, side)
     if not row:
         return None
     return CooldownState(
@@ -123,7 +129,7 @@ async def run_scan(
     deliver: Deliver | None = None,
     config: RadarConfig | None = None,
 ) -> dict[str, Any]:
-    """Evaluate every configured symbol and, if gates allow, send one webhook batch."""
+    """Evaluate every configured symbol and, if gates allow, send one webhook batch per side."""
     async with _cycle_lock:
         return await _run_scan(
             force=force,
@@ -224,14 +230,24 @@ async def _run_scan(
             suppress_reason = ""
             if verdict.triggered:
                 triggered += 1
-                state = _cooldown_state(spec.symbol)
-                held, reason = cooldown_decision(
-                    state,
-                    moment,
-                    indicators.price,
-                    cfg.scan.cooldown_hours,
-                    cfg.scan.step_up_pct,
-                )
+                side = verdict.side if verdict.side in ("rally", "panic") else "rally"
+                state = _cooldown_state(spec.symbol, side)
+                if side == "panic":
+                    held, reason = panic_cooldown_decision(
+                        state,
+                        moment,
+                        indicators.price,
+                        cfg.scan.panic_cooldown_hours,
+                        cfg.scan.step_down_pct,
+                    )
+                else:
+                    held, reason = cooldown_decision(
+                        state,
+                        moment,
+                        indicators.price,
+                        cfg.scan.cooldown_hours,
+                        cfg.scan.step_up_pct,
+                    )
                 if held:
                     suppressed += 1
                     suppress_reason = reason
@@ -267,16 +283,21 @@ async def _run_scan(
     day_start, day_end = local_day_bounds(moment, tz_name)
     wakes = db.count_wakes(day_start, day_end)
     payload: dict[str, Any] | None = None
+    payloads: list[dict[str, Any]] = []
     alert_id: str | None = None
     sent = 0
     delivery_status = "no signals"
-    batches = batch_signals(candidates)
+    # Rally first so sell-side batching stays the primary path. A mixed cycle
+    # can send a second panic_drop_batch if the shared daily cap still allows it.
+    rally_candidates = [s for s in candidates if s.side != "panic"]
+    panic_candidates = [s for s in candidates if s.side == "panic"]
+    side_batches = batch_signals(rally_candidates) + batch_signals(panic_candidates)
 
-    if batches:
-        batch = batches[0]
+    for batch in side_batches:
         if not wake_allowed(wakes, cfg.scan.max_wakes_per_day):
             delivery_status = "suppressed_daily_cap"
             payload = build_payload(batch, now=moment, alert_id=str(uuid.uuid4()))
+            payloads.append(payload)
             alert_id = payload["alert_id"]
             if not dry_run:
                 for signal in batch:
@@ -290,36 +311,43 @@ async def _run_scan(
                     created_at=scanned_at,
                     day_start=day_start,
                 )
-        elif dry_run:
-            payload = build_payload(batch, now=moment, alert_id=str(uuid.uuid4()))
-            alert_id = payload["alert_id"]
+            continue
+        payload = build_payload(batch, now=moment, alert_id=str(uuid.uuid4()))
+        payloads.append(payload)
+        alert_id = payload["alert_id"]
+        if dry_run:
             delivery_status = "dry_run"
+            continue
+        webhook = resolve_webhook(cfg)
+        result = await send(payload, webhook)
+        delivery_status = result.status
+        db.record_delivery(
+            alert_id=alert_id,
+            event_type=payload["event_type"],
+            summary=payload["summary"],
+            payload=payload,
+            signal_count=len(batch),
+            delivered=result.delivered,
+            counts_as_wake=result.delivered,
+            delivery_status=result.status,
+            attempts=result.attempts,
+            created_at=scanned_at,
+        )
+        if result.delivered:
+            sent += 1
+            wakes += 1
+            for signal in batch:
+                db.set_cooldown(signal.symbol, signal.price, scanned_at, alert_id, side=signal.side)
         else:
-            payload = build_payload(batch, now=moment, alert_id=str(uuid.uuid4()))
-            alert_id = payload["alert_id"]
-            webhook = resolve_webhook(cfg)
-            result = await send(payload, webhook)
-            delivery_status = result.status
-            db.record_delivery(
-                alert_id=alert_id,
-                event_type=payload["event_type"],
-                summary=payload["summary"],
-                payload=payload,
-                signal_count=len(batch),
-                delivered=result.delivered,
-                counts_as_wake=result.delivered,
-                delivery_status=result.status,
-                attempts=result.attempts,
-                created_at=scanned_at,
-            )
-            if result.delivered:
-                sent = 1
-                wakes += 1
-                for signal in batch:
-                    db.set_cooldown(signal.symbol, signal.price, scanned_at, alert_id)
-            else:
-                for signal in batch:
-                    db.set_suppress_reason(signal.symbol, "delivery_failed")
+            for signal in batch:
+                db.set_suppress_reason(signal.symbol, "delivery_failed")
+
+    if len(payloads) == 1:
+        payload = payloads[0]
+    elif len(payloads) > 1:
+        # Keep `payload` as the sell-side batch when both sides fire, matching
+        # the historical single-payload field. Full set is in `payloads`.
+        payload = payloads[0]
 
     summary = {
         "ran_at": scanned_at,
@@ -337,6 +365,7 @@ async def _run_scan(
         "delivery_status": delivery_status,
         "alert_id": alert_id,
         "payload": payload,
+        "payloads": payloads,
         "symbols": symbol_rows,
         "summary": (payload or {}).get("summary", ""),
     }

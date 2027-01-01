@@ -24,12 +24,14 @@ class Indicators:
     pct_change_5d: float | None
     pct_change_10d: float | None
     consecutive_up_days: int
+    consecutive_down_days: int
     rsi_14: float | None
     sma_20: float | None
     bb_upper: float | None
     bb_lower: float | None
     pct_above_sma20: float | None
     above_upper_band: bool
+    below_lower_band: bool
     volume_ratio_20d: float | None
     pct_from_52w_high: float | None
     pct_from_20d_high: float | None
@@ -42,6 +44,7 @@ class Verdict:
     overheat_score: float
     triggered_rules: list[str] = field(default_factory=list)
     indicators: Indicators | None = None
+    panic_score: float = 0.0
 
 
 @dataclass
@@ -60,3 +63,6 @@ class Signal:
     overheat_score: float
     triggered_rules: list[str]
     side: str
+    panic_score: float = 0.0
+    consecutive_down_days: int = 0
+    pct_from_20d_high: float | None = None

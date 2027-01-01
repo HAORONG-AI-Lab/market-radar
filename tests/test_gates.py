@@ -7,6 +7,7 @@ from app.gates import (
     cooldown_decision,
     local_day_bounds,
     market_is_open,
+    panic_cooldown_decision,
     wake_allowed,
 )
 
@@ -50,6 +51,32 @@ def test_cooldown_suppresses_until_expiry_or_step_up():
 
     later = alerted + timedelta(hours=24)
     held, reason = cooldown_decision(state, later, 100.0, 24, 3.0)
+    assert held is False
+    assert reason == ""
+
+
+def test_panic_cooldown_rearms_only_on_step_down():
+    alerted = datetime(2026, 1, 6, 15, 0, tzinfo=timezone.utc)
+    state = CooldownState(last_alert_price=100.0, last_alert_at=alerted)
+    now = alerted + timedelta(hours=2)
+
+    held, reason = panic_cooldown_decision(state, now, 98.0, 120, 5.0)
+    assert held is True
+    assert reason == "cooldown"
+
+    # Exactly -5% re-arms. A bounce does not.
+    held, reason = panic_cooldown_decision(state, now, 95.0, 120, 5.0)
+    assert held is False
+    assert reason == "step_down"
+
+    held, reason = panic_cooldown_decision(state, now, 95.01, 120, 5.0)
+    assert held is True
+
+    held, reason = panic_cooldown_decision(state, now, 104.0, 120, 5.0)
+    assert held is True
+
+    later = alerted + timedelta(hours=120)
+    held, reason = panic_cooldown_decision(state, later, 99.0, 120, 5.0)
     assert held is False
     assert reason == ""
 

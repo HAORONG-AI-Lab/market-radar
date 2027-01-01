@@ -6,6 +6,7 @@ from app.indicators import (
     bollinger,
     compute_indicators,
     compute_rsi,
+    consecutive_down_days,
     consecutive_up_days,
     pct_change,
     pct_from_prior_high,
@@ -28,6 +29,12 @@ def test_consecutive_up_days_counts_trailing_green_closes():
     assert consecutive_up_days([float(x) for x in RSI_CLOSES]) == 8
     assert consecutive_up_days([5, 4, 3]) == 0
     assert consecutive_up_days([1, 2, 2, 3]) == 1
+
+
+def test_consecutive_down_days_counts_trailing_red_closes():
+    assert consecutive_down_days([5.0, 4.0, 3.0, 2.0]) == 3
+    assert consecutive_down_days([1.0, 2.0, 3.0]) == 0
+    assert consecutive_down_days([3.0, 2.0, 2.0, 1.0]) == 1
 
 
 def test_rsi_matches_wilder_hand_calculation():
@@ -69,6 +76,7 @@ def test_flat_band_is_not_treated_as_a_breach():
     ind = compute_indicators(closes, highs, volumes)
     assert ind.sma_20 == pytest.approx(100.0)
     assert ind.above_upper_band is False
+    assert ind.below_lower_band is False
     assert ind.pct_above_sma20 == pytest.approx(0.0)
     assert ind.rsi_14 == 50.0
 
@@ -91,6 +99,7 @@ def test_compute_indicators_on_short_series():
     assert ind.pct_change_5d == pytest.approx(31.25)
     assert ind.pct_change_10d == pytest.approx(40.0)
     assert ind.consecutive_up_days == 8
+    assert ind.consecutive_down_days == 0
     assert round(ind.rsi_14 or 0, 2) == 86.73
     # Prior high among the first 15 closes is 20; latest price 21 is a breakout.
     assert ind.pct_from_20d_high == pytest.approx(5.0)

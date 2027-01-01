@@ -25,7 +25,7 @@ def test_app_starts_and_serves_radar_endpoints(tmp_path, monkeypatch):
         groups = client.get("/api/groups")
         assert groups.status_code == 200
         names = [g["name"] for g in groups.json()]
-        assert names == ["broad_etf", "growth_stock", "crypto"]
+        assert names == ["broad_etf", "growth_stock", "crypto", "crypto_equity"]
 
         overview = client.get("/api/overview")
         assert overview.status_code == 200

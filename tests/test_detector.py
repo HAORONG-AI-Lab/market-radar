@@ -1,5 +1,5 @@
 from app.config import PanicDrop, Thresholds
-from app.detector import evaluate, overheat_score
+from app.detector import evaluate, overheat_score, panic_score
 from app.models import Indicators
 
 
@@ -10,12 +10,14 @@ def _ind(**overrides) -> Indicators:
         pct_change_5d=0.4,
         pct_change_10d=0.5,
         consecutive_up_days=1,
+        consecutive_down_days=0,
         rsi_14=55.0,
         sma_20=99.0,
         bb_upper=104.0,
         bb_lower=94.0,
         pct_above_sma20=1.0,
         above_upper_band=False,
+        below_lower_band=False,
         volume_ratio_20d=1.0,
         pct_from_52w_high=-8.0,
         pct_from_20d_high=-4.0,
@@ -106,9 +108,11 @@ def test_score_hand_total_when_only_surge_and_rsi_are_maxed():
         pct_change_5d=0.0,
         pct_change_10d=0.0,
         consecutive_up_days=0,
+        consecutive_down_days=0,
         rsi_14=90.0,  # component 1 → 15
         pct_above_sma20=0.0,
         above_upper_band=False,
+        below_lower_band=False,
         sma_20=100.0,
         bb_upper=120.0,  # price 100 is below the midline contribution... price equals sma, position 0
         volume_ratio_20d=0.0,
@@ -119,33 +123,101 @@ def test_score_hand_total_when_only_surge_and_rsi_are_maxed():
     assert overheat_score(ind, GROWTH) == 40.0
 
 
+PANIC = PanicDrop(
+    enabled=True,
+    pct_change_1d=-6.5,
+    crash_1d=-10.0,
+    pct_change_5d=-11.0,
+    pct_change_10d=-16.0,
+    consecutive_down_days=5,
+    rsi_14=28,
+    volume_ratio_20d=1.8,
+    pct_below_sma20=7.5,
+    drawdown_20d_pct=12.0,
+)
+
+
 def test_panic_rules_stay_off_by_default():
-    crash = _ind(pct_change_1d=-12.0, pct_change_5d=-18.0, rsi_14=18.0)
-    verdict = evaluate(crash, GROWTH, PanicDrop(enabled=False, pct_change_1d=-6.0, pct_change_5d=-10.0, rsi_14=30))
+    crash = _ind(pct_change_1d=-12.0, pct_change_5d=-18.0, rsi_14=18.0, below_lower_band=True)
+    verdict = evaluate(crash, GROWTH, PanicDrop(enabled=False, pct_change_1d=-6.5, crash_1d=-10.0))
     assert verdict.triggered is False
     assert verdict.side == "none"
     assert "panic_1d" not in verdict.triggered_rules
+    assert "crash_1d" not in verdict.triggered_rules
 
 
-def test_panic_single_day_drop_triggers_when_enabled():
-    crash = _ind(pct_change_1d=-7.0, rsi_14=40.0)
-    verdict = evaluate(crash, GROWTH, PanicDrop(enabled=True, pct_change_1d=-6.0, pct_change_5d=-10.0, rsi_14=30))
+def test_panic_crash_day_triggers_alone_when_enabled():
+    crash = _ind(pct_change_1d=-10.5, rsi_14=40.0)
+    verdict = evaluate(crash, GROWTH, PANIC)
     assert verdict.triggered is True
     assert verdict.side == "panic"
-    assert verdict.triggered_rules == ["panic_1d"]
+    assert "crash_1d" in verdict.triggered_rules
+    assert verdict.panic_score > 0
 
 
-def test_panic_five_day_drop_needs_oversold_rsi():
+def test_ordinary_one_day_drop_does_not_fire_alone():
+    drop = _ind(pct_change_1d=-7.0, rsi_14=40.0, volume_ratio_20d=1.0)
+    verdict = evaluate(drop, GROWTH, PANIC)
+    assert verdict.triggered is False
+    assert "panic_1d" in verdict.triggered_rules
+
+
+def test_confirmed_washout_triggers():
+    washout = _ind(
+        pct_change_1d=-7.0,
+        pct_change_5d=-12.0,
+        rsi_14=26.0,
+        volume_ratio_20d=2.0,
+        below_lower_band=True,
+        pct_above_sma20=-9.0,
+        pct_from_20d_high=-14.0,
+        consecutive_down_days=5,
+    )
+    verdict = evaluate(washout, GROWTH, PANIC)
+    assert verdict.triggered is True
+    assert verdict.side == "panic"
+    assert "panic_1d" in verdict.triggered_rules
+    assert "oversold_rsi" in verdict.triggered_rules
+    assert "drawdown_20d" in verdict.triggered_rules
+
+
+def test_rsi_or_volume_alone_does_not_trigger_panic():
+    assert evaluate(_ind(rsi_14=20.0, pct_change_1d=-1.0), GROWTH, PANIC).triggered is False
+    assert evaluate(_ind(volume_ratio_20d=2.5, pct_change_1d=-1.0), GROWTH, PANIC).triggered is False
+
+
+def test_five_day_drop_needs_confirmation_and_washout():
     drop = _ind(pct_change_1d=-1.0, pct_change_5d=-12.0, rsi_14=45.0)
-    panic = PanicDrop(enabled=True, pct_change_1d=-6.0, pct_change_5d=-10.0, rsi_14=30)
-    assert evaluate(drop, GROWTH, panic).triggered is False
+    assert evaluate(drop, GROWTH, PANIC).triggered is False
 
-    confirmed = _ind(pct_change_1d=-1.0, pct_change_5d=-12.0, rsi_14=28.0)
-    verdict = evaluate(confirmed, GROWTH, panic)
+    rsi_only = _ind(pct_change_1d=-1.0, pct_change_5d=-12.0, rsi_14=26.0)
+    assert evaluate(rsi_only, GROWTH, PANIC).triggered is False
+
+    confirmed = _ind(
+        pct_change_1d=-1.5,
+        pct_change_5d=-12.0,
+        rsi_14=26.0,
+        below_lower_band=True,
+        pct_above_sma20=-8.0,
+    )
+    verdict = evaluate(confirmed, GROWTH, PANIC)
     assert verdict.triggered is True
     assert verdict.side == "panic"
     assert "panic_5d" in verdict.triggered_rules
     assert "oversold_rsi" in verdict.triggered_rules
+
+
+def test_bounce_day_after_selloff_does_not_fire():
+    bounce = _ind(
+        pct_change_1d=1.2,
+        pct_change_5d=-12.0,
+        rsi_14=26.0,
+        below_lower_band=True,
+        pct_from_20d_high=-14.0,
+    )
+    verdict = evaluate(bounce, GROWTH, PANIC)
+    assert verdict.triggered is False
+    assert "panic_5d" in verdict.triggered_rules
 
 
 def test_rally_takes_precedence_over_panic():
@@ -154,6 +226,17 @@ def test_rally_takes_precedence_over_panic():
     verdict = evaluate(
         _ind(pct_change_1d=5.0),
         GROWTH,
-        PanicDrop(enabled=True, pct_change_1d=-6.0),
+        PANIC,
     )
     assert verdict.side == "rally"
+
+
+def test_panic_score_is_bounded_and_higher_on_crash():
+    quiet = panic_score(_ind(), PANIC)
+    crash = panic_score(
+        _ind(pct_change_1d=-13.0, pct_change_5d=-22.0, rsi_14=18.0, volume_ratio_20d=2.4),
+        PANIC,
+    )
+    assert 0.0 <= quiet <= 100.0
+    assert crash > quiet
+    assert crash <= 100.0

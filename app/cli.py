@@ -15,7 +15,7 @@ from app.webhook import sample_test_payload, send_webhook
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="market-radar",
-        description="Scan for emotional short-term rallies and optionally wake a webhook.",
+        description="Scan for emotional rallies or panic drops and optionally wake a webhook.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

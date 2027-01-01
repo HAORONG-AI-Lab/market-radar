@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Market Radar — Emotional Rally Monitor</title>
+  <title>Market Radar — Rally and Panic-Drop Monitor</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -121,7 +121,7 @@
         <div class="logo">MR</div>
         <div>
           <h1>Market Radar</h1>
-          <p class="subtitle">Self-hosted emotional-rally monitor · Zero LLM tokens · One webhook per scan</p>
+          <p class="subtitle">Self-hosted rally and panic-drop monitor · Zero LLM tokens · Gated webhooks</p>
         </div>
       </div>
       <div class="actions">
@@ -264,6 +264,7 @@
       if (row.triggered && row.suppress_reason === "cooldown") return `<span class="badge amber">Cooldown</span>`;
       if (row.triggered && row.suppress_reason === "daily_cap") return `<span class="badge amber">Daily cap</span>`;
       if (row.triggered && row.suppress_reason === "delivery_failed") return `<span class="badge red">Send failed</span>`;
+      if (row.triggered && row.side === "panic") return `<span class="badge amber">Panic drop</span>`;
       if (row.triggered) return `<span class="badge red">Triggered</span>`;
       return `<span class="badge green">Quiet</span>`;
     }
@@ -304,7 +305,10 @@
           : "Webhook URL not set";
 
         $("scanBody").innerHTML = snaps.length ? snaps.map(row => {
-          const score = row.overheat_score == null ? 0 : Number(row.overheat_score);
+          const panic = row.side === "panic";
+          const score = panic
+            ? (row.panic_score == null ? 0 : Number(row.panic_score))
+            : (row.overheat_score == null ? 0 : Number(row.overheat_score));
           const rules = (row.triggered_rules || []).map(r => `<span class="badge">${escapeHtml(r)}</span>`).join("");
           return `<tr>
             <td>
@@ -323,7 +327,7 @@
             <td>${fmtChg(row.pct_from_52w_high)}</td>
             <td>
               <div class="score">
-                <span>${row.overheat_score == null ? "—" : score.toFixed(1)}</span>
+                <span>${(panic ? row.panic_score : row.overheat_score) == null ? "—" : score.toFixed(1)}</span>
                 <div class="bar"><span style="width:${Math.max(0, Math.min(100, score))}%"></span></div>
               </div>
             </td>

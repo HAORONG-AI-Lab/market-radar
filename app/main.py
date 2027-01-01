@@ -44,6 +44,7 @@ def _public_groups(cfg) -> list[dict[str, Any]]:
                 "symbols": [spec.symbol for spec in group.symbols],
                 "thresholds": group.thresholds.model_dump(),
                 "panic_drop_enabled": group.panic_drop.enabled,
+                "panic_drop": group.panic_drop.model_dump(),
             }
         )
     return groups
@@ -188,6 +189,8 @@ async def api_meta() -> dict[str, Any]:
         "max_wakes_per_day": cfg.scan.max_wakes_per_day,
         "cooldown_hours": cfg.scan.cooldown_hours,
         "step_up_pct": cfg.scan.step_up_pct,
+        "panic_cooldown_hours": cfg.scan.panic_cooldown_hours,
+        "step_down_pct": cfg.scan.step_down_pct,
         "webhook_configured": bool(webhook.url),
         "signature_enabled": bool(webhook.secret),
         "auth_header_configured": bool(webhook.auth_header and webhook.auth_value),

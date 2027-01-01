@@ -69,6 +69,57 @@ def _flag(value: Any) -> bool:
     return bool(value)
 
 
+def _column_names(cur, table: str, postgres: bool) -> set[str]:
+    if postgres:
+        cur.execute(
+            """
+            SELECT column_name FROM information_schema.columns
+            WHERE table_name = %s
+            """,
+            (table,),
+        )
+        return {str(row["column_name"] if isinstance(row, dict) else row[0]) for row in cur.fetchall()}
+    cur.execute(f"PRAGMA table_info({table})")
+    names = set()
+    for row in cur.fetchall():
+        names.add(str(row["name"] if isinstance(row, dict) or hasattr(row, "keys") else row[1]))
+    return names
+
+
+def _migrate_schema(cur, postgres: bool) -> None:
+    """Add buy-side columns and a per-side cooldown key on existing databases."""
+    snap_cols = _column_names(cur, "symbol_snapshots", postgres)
+    if "side" not in snap_cols:
+        cur.execute("ALTER TABLE symbol_snapshots ADD COLUMN side TEXT NOT NULL DEFAULT 'none'")
+    if "panic_score" not in snap_cols:
+        cur.execute("ALTER TABLE symbol_snapshots ADD COLUMN panic_score DOUBLE PRECISION")
+
+    cool_cols = _column_names(cur, "symbol_cooldowns", postgres)
+    if "side" in cool_cols:
+        return
+    cur.execute(
+        """
+        CREATE TABLE symbol_cooldowns_v2 (
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL DEFAULT 'rally',
+            last_alert_price DOUBLE PRECISION NOT NULL,
+            last_alert_at TEXT NOT NULL,
+            last_alert_id TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (symbol, side)
+        )
+        """
+    )
+    cur.execute(
+        """
+        INSERT INTO symbol_cooldowns_v2 (symbol, side, last_alert_price, last_alert_at, last_alert_id)
+        SELECT symbol, 'rally', last_alert_price, last_alert_at, last_alert_id
+        FROM symbol_cooldowns
+        """
+    )
+    cur.execute("DROP TABLE symbol_cooldowns")
+    cur.execute("ALTER TABLE symbol_cooldowns_v2 RENAME TO symbol_cooldowns")
+
+
 def init_db() -> None:
     settings = get_settings()
     id_col = "SERIAL PRIMARY KEY" if settings.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
@@ -92,8 +143,10 @@ def init_db() -> None:
                 pct_above_sma20 DOUBLE PRECISION,
                 above_upper_band INTEGER NOT NULL DEFAULT 0,
                 overheat_score DOUBLE PRECISION,
+                panic_score DOUBLE PRECISION,
                 triggered INTEGER NOT NULL DEFAULT 0,
                 triggered_rules TEXT NOT NULL DEFAULT '[]',
+                side TEXT NOT NULL DEFAULT 'none',
                 status TEXT NOT NULL DEFAULT 'pending',
                 suppress_reason TEXT NOT NULL DEFAULT '',
                 last_error TEXT NOT NULL DEFAULT '',
@@ -104,13 +157,16 @@ def init_db() -> None:
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS symbol_cooldowns (
-                symbol TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL DEFAULT 'rally',
                 last_alert_price DOUBLE PRECISION NOT NULL,
                 last_alert_at TEXT NOT NULL,
-                last_alert_id TEXT NOT NULL DEFAULT ''
+                last_alert_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (symbol, side)
             )
             """
         )
+        _migrate_schema(cur, settings.is_postgres)
         cur.execute(
             f"""
             CREATE TABLE IF NOT EXISTS webhook_deliveries (
@@ -166,14 +222,16 @@ def save_snapshot(row: dict[str, Any]) -> None:
         row.get("pct_above_sma20"),
         1 if row.get("above_upper_band") else 0,
         row.get("overheat_score"),
+        row.get("panic_score"),
         1 if row.get("triggered") else 0,
         rules,
+        row.get("side") or "none",
         row.get("status") or "ok",
         row.get("suppress_reason") or "",
         row.get("last_error") or "",
         row.get("scanned_at") or utcnow_iso(),
     )
-    placeholders = ", ".join([_p()] * 21)
+    placeholders = ", ".join([_p()] * 23)
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -181,8 +239,8 @@ def save_snapshot(row: dict[str, Any]) -> None:
             INSERT INTO symbol_snapshots (
                 symbol, group_name, currency, price, pct_change_1d, pct_change_5d, pct_change_10d,
                 consecutive_up_days, rsi_14, volume_ratio_20d, pct_from_52w_high, pct_from_20d_high,
-                pct_above_sma20, above_upper_band, overheat_score, triggered, triggered_rules,
-                status, suppress_reason, last_error, scanned_at
+                pct_above_sma20, above_upper_band, overheat_score, panic_score, triggered, triggered_rules,
+                side, status, suppress_reason, last_error, scanned_at
             ) VALUES ({placeholders})
             ON CONFLICT(symbol) DO UPDATE SET
                 group_name = excluded.group_name,
@@ -199,8 +257,10 @@ def save_snapshot(row: dict[str, Any]) -> None:
                 pct_above_sma20 = excluded.pct_above_sma20,
                 above_upper_band = excluded.above_upper_band,
                 overheat_score = excluded.overheat_score,
+                panic_score = excluded.panic_score,
                 triggered = excluded.triggered,
                 triggered_rules = excluded.triggered_rules,
+                side = excluded.side,
                 status = excluded.status,
                 suppress_reason = excluded.suppress_reason,
                 last_error = excluded.last_error,
@@ -266,10 +326,13 @@ def list_snapshots() -> list[dict[str, Any]]:
     return rows
 
 
-def get_cooldown(symbol: str) -> dict[str, Any] | None:
+def get_cooldown(symbol: str, side: str = "rally") -> dict[str, Any] | None:
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute(f"SELECT * FROM symbol_cooldowns WHERE symbol = {_p()}", (symbol,))
+        cur.execute(
+            f"SELECT * FROM symbol_cooldowns WHERE symbol = {_p()} AND side = {_p()}",
+            (symbol, side),
+        )
         return _row(cur.fetchone())
 
 
@@ -280,19 +343,19 @@ def list_cooldowns() -> list[dict[str, Any]]:
         return _rows(cur.fetchall())
 
 
-def set_cooldown(symbol: str, price: float, alerted_at: str, alert_id: str) -> None:
+def set_cooldown(symbol: str, price: float, alerted_at: str, alert_id: str, side: str = "rally") -> None:
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
             f"""
-            INSERT INTO symbol_cooldowns (symbol, last_alert_price, last_alert_at, last_alert_id)
-            VALUES ({_p()}, {_p()}, {_p()}, {_p()})
-            ON CONFLICT(symbol) DO UPDATE SET
+            INSERT INTO symbol_cooldowns (symbol, side, last_alert_price, last_alert_at, last_alert_id)
+            VALUES ({_p()}, {_p()}, {_p()}, {_p()}, {_p()})
+            ON CONFLICT(symbol, side) DO UPDATE SET
                 last_alert_price = excluded.last_alert_price,
                 last_alert_at = excluded.last_alert_at,
                 last_alert_id = excluded.last_alert_id
             """,
-            (symbol, price, alerted_at, alert_id),
+            (symbol, side, price, alerted_at, alert_id),
         )
 
 
